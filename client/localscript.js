@@ -2,17 +2,79 @@
 // STAN APLIKACJI I DRZEWO UKŁADU ORAZ SOCKET.IO
 //----------------------------------------------------------------------------------------//
 
-const fileContents = {};
-const fileTypes = {};
-let fileCounter = 1;
-let paintCounter = 1;
-let graphCounter = 1;
+const PAINT_WIDTH = 2000;
+const PAINT_HEIGHT = 1400;
+const MAX_IMPORT_TEXT_LENGTH = 5 * 1024 * 1024;
+
+const fileContents = {};   // text: zawartość, graph: JSON widoku
+const fileTypes = {};      // 'text' | 'paint' | 'graph'
+const textSync = {};       // fileName -> { base, ver, inflight, token } (stan synchronizacji OT)
+const paintData = {};      // fileName -> { strokes: [], background: '' }
+const paintViews = {};     // fileName -> widok otwartego rysunku (rejestruje initPaint)
 let layoutTree = null;
+let focusRenameHint = null;
 const mainContentEl = document.getElementById('main-content');
 const filesListEl = document.getElementById('files-list');
 
-let currentSocketUrl = localStorage.getItem('lan_socket_url') || 'http://localhost:3000';
+function escapeHtml(value) {
+    return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+// Te same reguły co na serwerze.
+function isValidFileName(name) {
+    return (
+        typeof name === 'string' &&
+        name === name.trim() &&
+        name.length > 0 &&
+        name.length <= 100 &&
+        !/[\u0000-\u001f<>:"/\\|?*]/.test(name) &&
+        name !== '.' &&
+        name !== '..'
+    );
+}
+
+function sanitizeFileName(name) {
+    const cleaned = String(name).replace(/[\u0000-\u001f<>:"/\\|?*]/g, '_').trim().slice(0, 100);
+    return cleaned || 'plik';
+}
+
+function freeFileName(base, extension) {
+    let index = 1;
+    while (Object.prototype.hasOwnProperty.call(fileTypes, `${base}_${index}${extension}`)) index++;
+    return `${base}_${index}${extension}`;
+}
+
+// ---- adres serwera ----------------------------------------------------------------------
+
+// Strona otwarta przez http(s) (aplikacja desktopowa albo przeglądarka wpisana na IP hosta)
+// łączy się z serwerem, z którego została pobrana.
+const ownOrigin = /^https?:$/.test(location.protocol) ? location.origin : 'http://localhost:3000';
+
+function isLocalAddress(url) {
+    return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(url);
+}
+
+function getInitialSocketUrl() {
+    const stored = localStorage.getItem('lan_socket_url');
+    // Stary zapis "localhost" nie ma sensu w przeglądarce otwartej na innym komputerze.
+    if (stored && !isLocalAddress(stored)) return stored;
+    return ownOrigin;
+}
+
+let currentSocketUrl = getInitialSocketUrl();
 let socket = null;
+
+function setConnectionStatus(text, color) {
+    const statusEl = document.getElementById('connection-status');
+    if (!statusEl) return;
+    statusEl.textContent = text;
+    statusEl.style.color = color;
+}
 
 function initSocketConnection(targetUrl) {
     if (socket) {
@@ -20,67 +82,59 @@ function initSocketConnection(targetUrl) {
     }
 
     currentSocketUrl = targetUrl;
-    localStorage.setItem('lan_socket_url', targetUrl);
 
     socket = io(targetUrl, {
-        reconnectionAttempts: 5,
-        timeout: 5000
+        reconnectionAttempts: 10,
+        timeout: 5000,
+        auth: { pin: localStorage.getItem('lan_pin') || '' }
     });
-
-    const statusEl = document.getElementById('connection-status');
 
     socket.on('connect', () => {
-        if (statusEl) {
-            if (targetUrl.includes('localhost') || targetUrl.includes('127.0.0.1')) {
-                statusEl.innerHTML = '🟢 Tryb: Host (Lokalny)';
-                statusEl.style.color = '#43b581';
-            } else {
-                statusEl.innerHTML = `🌐 Połączono z: ${targetUrl.replace('http://', '')}`;
-                statusEl.style.color = '#00b0f4';
-            }
+        if (isLocalAddress(targetUrl)) {
+            setConnectionStatus('🟢 Tryb: Host (Lokalny)', '#43b581');
+        } else {
+            setConnectionStatus(`🌐 Połączono z: ${targetUrl.replace(/^https?:\/\//, '')}`, '#00b0f4');
         }
     });
 
-    socket.on('connect_error', () => {
-        if (statusEl) {
-            statusEl.innerHTML = '🔴 Błąd połączenia!';
-            statusEl.style.color = '#f04747';
-        }
-    });
-
-    socket.on('files-state', (fileNames) => {
-        fileNames.forEach(({ fileName, content }) => addSyncedFile(fileName, content));
-    });
-
-    socket.on('file-added', ({ fileName, content }) => addSyncedFile(fileName, content));
-
-    socket.on('file-content-change', ({ fileName, content }) => {
-        fileContents[fileName] = content;
-
-        document.querySelectorAll('.pane-textarea').forEach((textarea) => {
-            if (textarea.dataset.filename !== fileName) return;
-
-            const selectionStart = textarea.selectionStart;
-            const selectionEnd = textarea.selectionEnd;
-            textarea.value = content;
-            textarea.setSelectionRange(
-                Math.min(selectionStart, content.length),
-                Math.min(selectionEnd, content.length)
-            );
-            if (typeof textarea.refreshHighlighting === 'function') {
-                textarea.refreshHighlighting();
-            }
+    socket.on('disconnect', () => {
+        // Anulujemy wiadomości zakolejkowane w czasie rozłączenia i unieważniamy
+        // oczekujące potwierdzenia; po powrocie serwer wyśle aktualny stan plików.
+        socket.sendBuffer = [];
+        Object.values(textSync).forEach((state) => {
+            state.inflight = null;
+            state.token++;
         });
+        setConnectionStatus('🟠 Rozłączono, łączenie…', '#faa61a');
     });
+
+    socket.on('connect_error', (error) => {
+        if (error && error.message === 'bad-pin') {
+            const pin = prompt('Ten serwer wymaga PIN-u. Podaj PIN sesji:');
+            if (pin !== null) {
+                localStorage.setItem('lan_pin', pin);
+                socket.auth = { pin };
+                socket.connect();
+                return;
+            }
+            setConnectionStatus('🔒 Wymagany PIN', '#f04747');
+            return;
+        }
+        setConnectionStatus('🔴 Błąd połączenia!', '#f04747');
+    });
+
+    socket.on('files-state', applyFilesState);
+    socket.on('file-added', (entry) => addSyncedEntry(entry));
+    socket.on('text-op', onRemoteTextOp);
+    socket.on('text-state', ({ fileName, content, version }) => resetTextState(fileName, content, version));
+    socket.on('paint-part', onRemotePaintPart);
+    socket.on('paint-stroke', onRemotePaintStroke);
 
     socket.on('graph-content-change', ({ fileName, content }) => {
         fileContents[fileName] = content;
     });
 
-    socket.on('file-renamed', ({ oldName, newName }) => {
-        applyFileRename(oldName, newName);
-    });
-
+    socket.on('file-renamed', ({ oldName, newName }) => applyFileRename(oldName, newName));
     socket.on('file-deleted', removeFileEverywhere);
 }
 
@@ -99,7 +153,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     if (btnHost) {
         btnHost.addEventListener('click', () => {
-            initSocketConnection('http://localhost:3000');
+            localStorage.removeItem('lan_socket_url');
+            location.reload(); // panele są związane z poprzednim połączeniem
         });
     }
 
@@ -120,11 +175,12 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             localStorage.setItem('last_joined_ip', ipInput.value.trim());
-            initSocketConnection(rawIp);
+            localStorage.setItem('lan_socket_url', rawIp);
             location.reload(); // Odświeżenie aplikacji z nowym połączeniem
         });
     }
 });
+
 //----------------------------------------------------------------------------------------//
 // ROZWIJANIE MENU NOWEGO ELEMENTU
 //----------------------------------------------------------------------------------------//
@@ -132,6 +188,11 @@ document.addEventListener('DOMContentLoaded', () => {
 function toggleNewItemMenu() {
     const menu = document.getElementById('new-item-menu');
     if (menu) menu.classList.toggle('show');
+}
+
+function closeNewItemMenu() {
+    const menu = document.getElementById('new-item-menu');
+    if (menu) menu.classList.remove('show');
 }
 
 window.addEventListener('click', (e) => {
@@ -142,106 +203,331 @@ window.addEventListener('click', (e) => {
     }
 });
 
-
 //----------------------------------------------------------------------------------------//
-// TWORZENIE NOWEGO PLIKU (LISTA BOCZNA)
+// SYNCHRONIZACJA TEKSTU (OT)
 //----------------------------------------------------------------------------------------//
 
-function createTextEditorFile() {
-    const fileName = `Notatka_${fileCounter}.txt`;
-    fileCounter++;
-    fileTypes[fileName] = 'text';
-    fileContents[fileName] = "";
+function getTextareas(fileName) {
+    return Array.from(document.querySelectorAll('.pane-textarea'))
+        .filter((textarea) => textarea.dataset.filename === fileName);
+}
 
-    const openFile = (name) => {
-        if (!fileContents.hasOwnProperty(name)) fileContents[name] = "";
-        fileTypes[name] = 'text';
-        addOpenFile(name);
+// Podmienia tekst w otwartych edytorach, zachowując kursor i przewinięcie.
+// `op` (opcjonalnie) opisuje zmianę, według której przesuwamy kursor.
+function applyTextToEditors(fileName, newText, op) {
+    fileContents[fileName] = newText;
+
+    getTextareas(fileName).forEach((textarea) => {
+        const start = textarea.selectionStart;
+        const end = textarea.selectionEnd;
+        const scrollTop = textarea.scrollTop;
+        const scrollLeft = textarea.scrollLeft;
+
+        textarea.value = newText;
+
+        const newStart = op ? OT.mapPos(start, op, 'before') : start;
+        const newEnd = op ? OT.mapPos(end, op, 'before') : end;
+        textarea.setSelectionRange(Math.min(newStart, newText.length), Math.min(newEnd, newText.length));
+        textarea.scrollTop = scrollTop;
+        textarea.scrollLeft = scrollLeft;
+
+        if (typeof textarea.refreshHighlighting === 'function') {
+            textarea.refreshHighlighting();
+        }
+    });
+}
+
+function initTextSync(fileName, content, version) {
+    const previous = textSync[fileName];
+    textSync[fileName] = {
+        base: content,
+        ver: version,
+        inflight: null,
+        token: previous ? previous.token + 1 : 0
     };
+}
 
-    if (socket) {
-        socket.emit('open-file', fileName, openFile);
-    } else {
-        openFile(fileName);
+// Zastępuje stan pliku wersją z serwera (start, reconnect, wykryta luka w wersjach).
+function resetTextState(fileName, content, version) {
+    if (fileTypes[fileName] !== 'text') return;
+
+    const previousText = fileContents[fileName] || '';
+    initTextSync(fileName, content, version);
+
+    if (previousText !== content) {
+        applyTextToEditors(fileName, content, OT.diffOp(previousText, content));
+    }
+}
+
+function onLocalTextChange(fileName, newValue) {
+    fileContents[fileName] = newValue;
+    flushText(fileName);
+}
+
+// Wysyła zmiany zebrane od ostatniego potwierdzenia. Naraz leci tylko jedna operacja.
+function flushText(fileName) {
+    const state = textSync[fileName];
+    if (!state || state.inflight || !socket || !socket.connected) return;
+
+    const current = fileContents[fileName] || '';
+    const op = OT.diffOp(state.base, current);
+    if (!op) return;
+
+    state.inflight = op;
+    const token = state.token;
+
+    socket.emit('text-op', { fileName, baseVersion: state.ver, op }, (result) => {
+        const live = textSync[fileName];
+        if (!live || live.token !== token) return; // nieaktualne potwierdzenie
+
+        if (result && result.ok) {
+            live.base = OT.applyOp(live.base, live.inflight);
+            live.ver = result.version;
+            live.inflight = null;
+            flushText(fileName);
+        } else if (result && result.resync) {
+            resetTextState(fileName, result.content, result.version);
+        } else {
+            live.inflight = null;
+            socket.emit('text-state-request', fileName);
+        }
+    });
+}
+
+function onRemoteTextOp({ fileName, op, version }) {
+    const state = textSync[fileName];
+    if (!state || fileTypes[fileName] !== 'text') return;
+
+    if (version <= state.ver) return;
+    if (version !== state.ver + 1) {
+        socket.emit('text-state-request', fileName); // przegapiliśmy operację
+        return;
     }
 
-    const menu = document.getElementById('new-item-menu');
-    if (menu) menu.classList.remove('show');
+    const current = fileContents[fileName] || '';
+    const inflight = state.inflight;
+
+    // Stan "potwierdzony + nasza wysłana operacja" i niewysłane jeszcze zmiany lokalne.
+    const confirmedPlusInflight = inflight ? OT.applyOp(state.base, inflight) : state.base;
+    const unsent = OT.diffOp(confirmedPlusInflight, current);
+
+    state.base = OT.applyOp(state.base, op);
+    state.ver = version;
+
+    let remote = op;
+    if (inflight) {
+        const remoteOverInflight = OT.transformOp(op, inflight, false);
+        state.inflight = OT.transformOp(inflight, op, true);
+        remote = remoteOverInflight;
+    }
+    if (unsent) {
+        remote = OT.transformOp(remote, unsent, false);
+    }
+
+    if (!OT.isValidOp(remote, current.length)) {
+        socket.emit('text-state-request', fileName);
+        return;
+    }
+
+    applyTextToEditors(fileName, OT.applyOp(current, remote), remote);
+}
+
+//----------------------------------------------------------------------------------------//
+// SYNCHRONIZACJA PAINTA (POCIĄGNIĘCIA)
+//----------------------------------------------------------------------------------------//
+
+function onRemotePaintPart(part) {
+    const view = paintViews[part.fileName];
+    if (view) view.drawRemotePart(part);
+}
+
+function onRemotePaintStroke(stroke) {
+    const data = paintData[stroke.fileName];
+    if (!data) return;
+
+    const { fileName, ...cleanStroke } = stroke;
+    data.strokes.push(cleanStroke);
+
+    const view = paintViews[fileName];
+    if (view) view.finishRemoteStroke(cleanStroke);
+}
+
+function sendPaintPart(fileName, stroke) {
+    if (socket && socket.connected) socket.emit('paint-part', { fileName, ...stroke });
+}
+
+function sendPaintStroke(fileName, stroke) {
+    if (paintData[fileName]) paintData[fileName].strokes.push(stroke);
+    if (socket) socket.emit('paint-stroke', { fileName, ...stroke });
+}
+
+//----------------------------------------------------------------------------------------//
+// TWORZENIE PLIKÓW (LISTA BOCZNA)
+//----------------------------------------------------------------------------------------//
+
+function requestCreateFile(fileName, extra = {}) {
+    if (!socket) return;
+
+    socket.emit('open-file', { fileName, ...extra }, (entry) => {
+        if (!entry) {
+            alert('Nie udało się utworzyć pliku (zła nazwa albo osiągnięto limit plików).');
+            return;
+        }
+        addSyncedEntry(entry);
+    });
+}
+
+function createTextEditorFile() {
+    requestCreateFile(freeFileName('Notatka', '.txt'));
+    closeNewItemMenu();
 }
 
 function createPaintFile() {
-    const fileName = `Rysunek_${paintCounter}.png`;
-    paintCounter++;
-    fileTypes[fileName] = 'paint';
-    fileContents[fileName] = "";
-
-    const openFile = (name) => {
-        if (!fileContents.hasOwnProperty(name)) fileContents[name] = "";
-        fileTypes[name] = 'paint';
-        addOpenFile(name);
-    };
-
-    if (socket) {
-        socket.emit('open-file', fileName, openFile);
-    } else {
-        openFile(fileName);
-    }
-
-    const menu = document.getElementById('new-item-menu');
-    if (menu) menu.classList.remove('show');
+    requestCreateFile(freeFileName('Rysunek', '.png'));
+    closeNewItemMenu();
 }
-
-//----------------------------------------------------------------------------------------//
-// TWORZENIE PLIKU WYKRESU
-//----------------------------------------------------------------------------------------//
 
 function createGraphFile() {
-    const fileName = `Wykres_${graphCounter}.graph`;
-    graphCounter++;
-
-    fileTypes[fileName] = 'graph';
-    fileContents[fileName] = '';
-
-    const openFile = (name) => {
-        if (!fileContents.hasOwnProperty(name)) {
-            fileContents[name] = '';
-        }
-
-        fileTypes[name] = 'graph';
-        addOpenFile(name);
-    };
-
-    if (socket) {
-        socket.emit('open-file', fileName, openFile);
-    } else {
-        openFile(fileName);
-    }
-
-    const menu = document.getElementById('new-item-menu');
-    if (menu) menu.classList.remove('show');
+    requestCreateFile(freeFileName('Wykres', '.graph'));
+    closeNewItemMenu();
 }
 
-function addSyncedFile(fileName, content = '') {
-    if (!fileContents.hasOwnProperty(fileName)) fileContents[fileName] = content;
-    // Domyślnie pliki z synchronizacji traktujemy jako tekst, chyba że rozszerzenie wskazuje inaczej
-    if (fileName.endsWith('.png')) {
-        fileTypes[fileName] = 'paint';
-    } else if (fileName.endsWith('.graph')) {
-        fileTypes[fileName] = 'graph';
-    } else {
-        fileTypes[fileName] = 'text';
+//----------------------------------------------------------------------------------------//
+// OTWIERANIE PLIKÓW Z DYSKU
+//----------------------------------------------------------------------------------------//
+
+function imageFileToBackground(file) {
+    return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const image = new Image();
+
+        image.onload = () => {
+            const canvas = document.createElement('canvas');
+            canvas.width = PAINT_WIDTH;
+            canvas.height = PAINT_HEIGHT;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, PAINT_WIDTH, PAINT_HEIGHT);
+
+            const scale = Math.min(1, PAINT_WIDTH / image.width, PAINT_HEIGHT / image.height);
+            const width = image.width * scale;
+            const height = image.height * scale;
+            ctx.drawImage(image, (PAINT_WIDTH - width) / 2, (PAINT_HEIGHT - height) / 2, width, height);
+
+            URL.revokeObjectURL(url);
+            resolve(canvas.toDataURL('image/jpeg', 0.9));
+        };
+
+        image.onerror = () => {
+            URL.revokeObjectURL(url);
+            reject(new Error('Nie udało się wczytać obrazu'));
+        };
+
+        image.src = url;
+    });
+}
+
+async function importLocalFile(file) {
+    const originalName = sanitizeFileName(file.name);
+    const dotIndex = originalName.lastIndexOf('.');
+    const baseName = dotIndex > 0 ? originalName.slice(0, dotIndex) : originalName;
+    const extension = dotIndex > 0 ? originalName.slice(dotIndex).toLowerCase() : '';
+
+    if (file.type.startsWith('image/') || ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'].includes(extension)) {
+        try {
+            const background = await imageFileToBackground(file);
+            requestCreateFile(`${baseName}.png`, { background });
+        } catch (error) {
+            alert(`${file.name}: ${error.message}`);
+        }
+        return;
     }
+
+    if (file.size > MAX_IMPORT_TEXT_LENGTH) {
+        alert(`${file.name}: plik jest za duży (maks. 5 MB).`);
+        return;
+    }
+
+    const content = await file.text();
+
+    if (extension === '.graph') {
+        try {
+            JSON.parse(content);
+        } catch (error) {
+            alert(`${file.name}: to nie jest poprawny plik wykresu.`);
+            return;
+        }
+    }
+
+    requestCreateFile(originalName, { content });
+}
+
+function openFileFromDisk() {
+    closeNewItemMenu();
+
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.accept = 'text/*,image/*,.txt,.md,.js,.json,.html,.css,.csv,.graph';
+    input.addEventListener('change', () => {
+        Array.from(input.files).forEach((file) => {
+            importLocalFile(file).catch((error) => alert(`${file.name}: ${error.message}`));
+        });
+    });
+    input.click();
+}
+
+//----------------------------------------------------------------------------------------//
+// STAN PLIKÓW OTRZYMANY Z SERWERA
+//----------------------------------------------------------------------------------------//
+
+function addSyncedEntry(entry) {
+    if (!entry || typeof entry.fileName !== 'string') return;
+
+    const { fileName, type } = entry;
+    const existed = Object.prototype.hasOwnProperty.call(fileTypes, fileName);
+    fileTypes[fileName] = type;
+
+    if (type === 'text') {
+        initTextSync(fileName, entry.content, entry.version);
+        if (!existed || fileContents[fileName] !== entry.content) {
+            applyTextToEditors(fileName, entry.content, existed ? OT.diffOp(fileContents[fileName] || '', entry.content) : null);
+        }
+    } else if (type === 'paint') {
+        paintData[fileName] = { strokes: entry.strokes || [], background: entry.background || '' };
+        fileContents[fileName] = '';
+        if (existed && paintViews[fileName]) paintViews[fileName].rebuild();
+    } else if (type === 'graph') {
+        fileContents[fileName] = entry.content || '';
+    }
+
     addOpenFile(fileName);
 }
 
-function applyFileRename(oldName, newName) {
-    if (!fileContents.hasOwnProperty(oldName)) return;
+// Po (ponownym) połączeniu serwer jest źródłem prawdy.
+function applyFilesState(entries) {
+    const serverNames = new Set(entries.map((entry) => entry.fileName));
 
-    fileContents[newName] = fileContents[oldName];
-    delete fileContents[oldName];
+    Object.keys(fileTypes).forEach((fileName) => {
+        if (!serverNames.has(fileName)) removeFileEverywhere(fileName);
+    });
 
-    fileTypes[newName] = fileTypes[oldName];
-    delete fileTypes[oldName];
+    entries.forEach(addSyncedEntry);
+}
+
+function layoutHasFile(fileName) {
+    return Boolean(findNodeAndParent(layoutTree, fileName));
+}
+
+function moveKey(map, oldName, newName) {
+    if (Object.prototype.hasOwnProperty.call(map, oldName)) {
+        map[newName] = map[oldName];
+        delete map[oldName];
+    }
+}
+
+function renameFileLocally(oldName, newName) {
+    [fileContents, fileTypes, textSync, paintData].forEach((map) => moveKey(map, oldName, newName));
 
     const fileItem = Array.from(document.querySelectorAll('.file-item'))
         .find((item) => item.dataset.filename === oldName);
@@ -259,20 +545,37 @@ function applyFileRename(oldName, newName) {
         }
     }
 
+    const wasVisible = layoutHasFile(oldName);
     renameInTree(layoutTree);
-    renderWorkspace();
+
+    // Odświeżamy ekran tylko wtedy, gdy zmieniony plik jest właśnie wyświetlany.
+    if (wasVisible) {
+        focusRenameHint = { oldName, newName };
+        renderWorkspace();
+        focusRenameHint = null;
+    }
+}
+
+function applyFileRename(oldName, newName) {
+    if (!Object.prototype.hasOwnProperty.call(fileTypes, oldName)) return;
+    renameFileLocally(oldName, newName);
 }
 
 function removeFileEverywhere(fileName) {
+    const wasVisible = layoutHasFile(fileName);
+
     delete fileContents[fileName];
     delete fileTypes[fileName];
+    delete textSync[fileName];
+    delete paintData[fileName];
+
     removeFileFromLayout(fileName);
 
     const fileItem = Array.from(document.querySelectorAll('.file-item'))
         .find((item) => item.dataset.filename === fileName);
     if (fileItem) fileItem.remove();
 
-    renderWorkspace();
+    if (wasVisible) renderWorkspace();
 }
 
 function addOpenFile(fileName) {
@@ -285,13 +588,14 @@ function addOpenFile(fileName) {
     li.dataset.filename = fileName;
     li.draggable = true;
     li.innerHTML = `
-        <span class="file-name" title="Kliknij dwukrotnie, aby zmienić nazwę">${fileName}</span>
+        <span class="file-name" title="Kliknij dwukrotnie, aby zmienić nazwę"></span>
         <div class="file-actions">
             <button class="rename-file" title="Zmień nazwę">✏️</button>
             <button class="save-file" title="Zapisz na dysku">💾</button>
-            <button class="close-file" title="Zamknij z listy">✕</button>
+            <button class="close-file" title="Usuń plik (dla wszystkich)">🗑️</button>
         </div>
     `;
+    li.querySelector('.file-name').textContent = fileName;
 
     li.addEventListener('dragstart', (e) => {
         if (li.querySelector('.file-name').isContentEditable) {
@@ -413,10 +717,55 @@ function handleDropOnPane(targetFileName, draggedFileName, position) {
 // RENDEROWANIE OBSZARU ROBOCZEGO Z SUWAKAMI
 //----------------------------------------------------------------------------------------//
 
+function registerPaneCleanup(pane, fn) {
+    if (!pane._cleanups) pane._cleanups = [];
+    pane._cleanups.push(fn);
+}
+
+// Zwalnia nasłuchiwacze, obserwatory i animacje paneli, zanim zostaną usunięte z DOM.
+function cleanupPanes(root) {
+    root.querySelectorAll('.editor-pane').forEach((pane) => {
+        (pane._cleanups || []).forEach((fn) => {
+            try { fn(); } catch (error) { console.error(error); }
+        });
+        pane._cleanups = [];
+    });
+}
+
+function captureEditorFocus() {
+    const el = document.activeElement;
+    if (!el || !el.classList || !el.classList.contains('pane-textarea')) return null;
+
+    return {
+        fileName: el.dataset.filename,
+        start: el.selectionStart,
+        end: el.selectionEnd,
+        scrollTop: el.scrollTop,
+        scrollLeft: el.scrollLeft
+    };
+}
+
+function restoreEditorFocus(saved) {
+    if (!saved) return;
+
+    const fileName = focusRenameHint && focusRenameHint.oldName === saved.fileName
+        ? focusRenameHint.newName
+        : saved.fileName;
+    const textarea = getTextareas(fileName)[0];
+    if (!textarea) return;
+
+    textarea.focus({ preventScroll: true });
+    textarea.setSelectionRange(saved.start, saved.end);
+    textarea.scrollTop = saved.scrollTop;
+    textarea.scrollLeft = saved.scrollLeft;
+}
+
 function renderWorkspace() {
     const mainContent = document.getElementById('main-content');
     if (!mainContent) return;
 
+    const savedFocus = captureEditorFocus();
+    cleanupPanes(mainContent);
     mainContent.innerHTML = '';
 
     if (!layoutTree) {
@@ -432,6 +781,7 @@ function renderWorkspace() {
     const workspaceElement = renderNode(layoutTree);
     mainContent.appendChild(workspaceElement);
     updateActiveHighlights();
+    restoreEditorFocus(savedFocus);
 }
 
 function renderNode(node) {
@@ -565,7 +915,7 @@ function createPaneElement(fileName) {
 
     pane.innerHTML = `
         <div class="editor-top-bar" style="display: flex; justify-content: space-between; align-items: center; padding: 10px 16px; background-color: #2f3136; border-bottom: 1px solid #202225; font-size: 14px; font-weight: bold; color: #dcddde;">
-            <span>${icon} ${fileName}</span>
+            <span class="pane-title"></span>
             <div style="display: flex; gap: 6px; align-items: center;">
                 <button class="maximize-pane-btn" title="Ustaw na pełny ekran" style="background: transparent; border: none; color: #8e9297; cursor: pointer; font-size: 13px; padding: 2px 6px; border-radius: 4px;">▢</button>
                 <button class="close-pane-btn" title="Zamknij ten panel" style="background: transparent; border: none; color: #8e9297; cursor: pointer; font-size: 14px; padding: 2px 6px; border-radius: 4px;">✕</button>
@@ -573,6 +923,7 @@ function createPaneElement(fileName) {
         </div>
         ${innerContent}
     `;
+    pane.querySelector('.pane-title').textContent = `${icon} ${fileName}`;
 
     if (type === 'text') {
         const textarea = pane.querySelector('.pane-textarea');
@@ -581,8 +932,7 @@ function createPaneElement(fileName) {
         initHighlighting(pane, textarea);
 
         textarea.addEventListener('input', (e) => {
-            fileContents[fileName] = e.target.value;
-            if (socket) socket.emit('file-content-change', { fileName, content: e.target.value });
+            onLocalTextChange(fileName, e.target.value);
         });
     } else if (type === 'paint') {
         initPaint(pane, fileName);
@@ -675,12 +1025,11 @@ if (filesListEl) {
         }
 
         if (e.target.classList.contains('close-file') || e.target.closest('.close-file')) {
-            delete fileContents[fileName];
-            delete fileTypes[fileName];
-            removeFileFromLayout(fileName);
-            fileItem.remove();
-            renderWorkspace();
+            if (!confirm(`Usunąć plik "${fileName}" dla wszystkich uczestników?\nTej operacji nie można cofnąć.`)) {
+                return;
+            }
 
+            removeFileEverywhere(fileName);
             if (socket) {
                 socket.emit('delete-file', fileName);
             }
@@ -828,27 +1177,82 @@ function updateActiveHighlights() {
 }
 
 //----------------------------------------------------------------------------------------//
-// FUNKCJA ZAPISU PLIKU NA DYSK (Tekst + Paint)
+// RYSUNKI: RYSOWANIE POCIĄGNIĘĆ I EKSPORT DO PNG
+//----------------------------------------------------------------------------------------//
+
+function paintDrawPoints(ctx, stroke, points) {
+    if (!points || points.length === 0) return;
+
+    const color = stroke.tool === 'eraser' ? '#ffffff' : stroke.color;
+
+    if (points.length === 1) {
+        ctx.beginPath();
+        ctx.arc(points[0][0], points[0][1], stroke.size / 2, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+        return;
+    }
+
+    ctx.beginPath();
+    ctx.moveTo(points[0][0], points[0][1]);
+    for (let i = 1; i < points.length; i++) {
+        ctx.lineTo(points[i][0], points[i][1]);
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = stroke.size;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.stroke();
+}
+
+// Składa gotowy obraz z tła i pociągnięć (działa także dla rysunków, które nie są otwarte).
+async function renderPaintToBlob(fileName) {
+    const data = paintData[fileName] || { strokes: [], background: '' };
+
+    const canvas = document.createElement('canvas');
+    canvas.width = PAINT_WIDTH;
+    canvas.height = PAINT_HEIGHT;
+    const ctx = canvas.getContext('2d');
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    if (data.background) {
+        await new Promise((resolve) => {
+            const image = new Image();
+            image.onload = () => {
+                ctx.drawImage(image, 0, 0);
+                resolve();
+            };
+            image.onerror = resolve;
+            image.src = data.background;
+        });
+    }
+
+    data.strokes.forEach((stroke) => paintDrawPoints(ctx, stroke, stroke.points));
+
+    return new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+}
+
+//----------------------------------------------------------------------------------------//
+// FUNKCJA ZAPISU PLIKU NA DYSK (Tekst + Paint + Wykres)
 //----------------------------------------------------------------------------------------//
 
 async function saveFileToDisk(fileName) {
-    const content = fileContents[fileName] || "";
-    const isPaint = fileTypes[fileName] === 'paint';
+    const type = fileTypes[fileName];
+    const isPaint = type === 'paint';
 
-    const extension = isPaint ? '.png' : '';
-    const suggestedName = isPaint
-        ? (fileName.toLowerCase().endsWith('.png') ? fileName : fileName + extension)
+    const suggestedName = isPaint && !fileName.toLowerCase().endsWith('.png')
+        ? fileName + '.png'
         : fileName;
 
-    let blob;
+    const blob = isPaint
+        ? await renderPaintToBlob(fileName)
+        : new Blob([fileContents[fileName] || ''], { type: 'text/plain;charset=utf-8' });
 
-    if (isPaint) {
-        const response = await fetch(content);
-        blob = await response.blob();
-    } else {
-        blob = new Blob([content], {
-            type: 'text/plain;charset=utf-8'
-        });
+    if (!blob) {
+        alert('Nie udało się przygotować pliku do zapisu.');
+        return;
     }
 
     if ('showSaveFilePicker' in window) {
@@ -866,7 +1270,7 @@ async function saveFileToDisk(fileName) {
                     types: [{
                         description: 'Pliki tekstowe',
                         accept: {
-                            'text/plain': ['.txt', '.js', '.html', '.md']
+                            'text/plain': ['.txt', '.js', '.html', '.md', '.graph']
                         }
                     }]
                 };
@@ -1052,48 +1456,65 @@ function initPaint(pane, fileName) {
     canvas.height = container.clientHeight || 600;
 
     const bufferCanvas = document.createElement('canvas');
-    bufferCanvas.width = 2000;
-    bufferCanvas.height = 1400;
+    bufferCanvas.width = PAINT_WIDTH;
+    bufferCanvas.height = PAINT_HEIGHT;
 
     const bufferCtx = bufferCanvas.getContext('2d');
 
     bufferCtx.fillStyle = '#ffffff';
     bufferCtx.fillRect(0, 0, bufferCanvas.width, bufferCanvas.height);
 
-    if (fileContents[fileName]) {
-        const savedImage = new Image();
+    // Rysunek = obraz tła (opcjonalny) + lista pociągnięć. Dzięki temu równoczesne rysowanie
+    // przez kilka osób nie nadpisuje cudzych linii, a wiadomości są małe.
+    let backgroundImage = null;
+    let backgroundSrc = '';
 
-        savedImage.onload = () => {
-            bufferCtx.clearRect(0, 0, bufferCanvas.width, bufferCanvas.height);
-            bufferCtx.drawImage(savedImage, 0, 0);
-            redraw();
-        };
+    function rebuild() {
+        const data = paintData[fileName] || { strokes: [], background: '' };
 
-        savedImage.src = fileContents[fileName];
-    }
+        function paintAll() {
+            bufferCtx.fillStyle = '#ffffff';
+            bufferCtx.fillRect(0, 0, bufferCanvas.width, bufferCanvas.height);
 
-    // Natychmiastowa synchronizacja rysunku od innych użytkowników w czasie rzeczywistym
-    if (socket) {
-        const handleRemotePaintChange = ({ fileName: changedFile, content }) => {
-            if (changedFile === fileName && content) {
-                fileContents[fileName] = content;
-                const remoteImage = new Image();
-                remoteImage.onload = () => {
-                    bufferCtx.clearRect(0, 0, bufferCanvas.width, bufferCanvas.height);
-                    bufferCtx.drawImage(remoteImage, 0, 0);
-                    redraw();
-                };
-                remoteImage.src = content;
+            if (backgroundImage && backgroundSrc === data.background) {
+                bufferCtx.drawImage(backgroundImage, 0, 0);
             }
-        };
 
-        socket.on('file-content-change', handleRemotePaintChange);
+            data.strokes.forEach((stroke) => paintDrawPoints(bufferCtx, stroke, stroke.points));
+            redraw();
+        }
 
-        // Opcjonalne czyszczenie nasłuchiwania przy zamykaniu panelu (zapobiega wyciekom pamięci)
-        pane.querySelector('.close-pane-btn').addEventListener('click', () => {
-            socket.off('file-content-change', handleRemotePaintChange);
-        }, { once: true });
+        if (data.background && backgroundSrc !== data.background) {
+            const image = new Image();
+            image.onload = () => {
+                backgroundImage = image;
+                backgroundSrc = data.background;
+                paintAll();
+            };
+            image.src = data.background;
+        }
+
+        paintAll();
     }
+
+    // Cudze pociągnięcia: najpierw częściowe (na żywo), na końcu kompletne.
+    const remoteLiveStrokes = new Set();
+
+    const paintView = {
+        rebuild,
+        drawRemotePart(part) {
+            remoteLiveStrokes.add(part.id);
+            paintDrawPoints(bufferCtx, part, part.points);
+            redraw();
+        },
+        finishRemoteStroke(stroke) {
+            if (remoteLiveStrokes.delete(stroke.id)) return; // już narysowane na żywo
+            paintDrawPoints(bufferCtx, stroke, stroke.points);
+            redraw();
+        }
+    };
+
+    paintViews[fileName] = paintView;
 
     let scale = 1;
     let offsetX = (canvas.width - bufferCanvas.width) / 2;
@@ -1147,11 +1568,52 @@ function initPaint(pane, fileName) {
         sizeLabel.textContent = `${brushSize} px`;
     }
 
-    function saveDrawing() {
-        const dataUrl = bufferCanvas.toDataURL('image/png');
-        fileContents[fileName] = dataUrl;
-        if (socket) {
-            socket.emit('file-content-change', { fileName, content: dataUrl });
+    const MAX_POINTS_PER_STROKE = 5000;
+    const PART_INTERVAL_MS = 50;
+
+    let currentStroke = null;
+    let sentPointCount = 0;
+    let lastPartTime = 0;
+
+    function newStrokeId() {
+        return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+    }
+
+    function beginStroke() {
+        currentStroke = {
+            id: newStrokeId(),
+            tool: activeTool,
+            color: brushColor,
+            size: brushSize,
+            points: []
+        };
+        sentPointCount = 0;
+        lastPartTime = 0;
+    }
+
+    function sendStrokePart() {
+        if (!currentStroke || currentStroke.points.length <= sentPointCount) return;
+
+        const from = Math.max(0, sentPointCount - 1); // nakładamy jeden punkt dla ciągłości linii
+        sendPaintPart(fileName, {
+            id: currentStroke.id,
+            tool: currentStroke.tool,
+            color: currentStroke.color,
+            size: currentStroke.size,
+            points: currentStroke.points.slice(from)
+        });
+        sentPointCount = currentStroke.points.length;
+        lastPartTime = performance.now();
+    }
+
+    function endStroke() {
+        if (!currentStroke) return;
+
+        const stroke = currentStroke;
+        currentStroke = null;
+
+        if (stroke.points.length > 0) {
+            sendPaintStroke(fileName, stroke);
         }
     }
 
@@ -1228,6 +1690,13 @@ function initPaint(pane, fileName) {
 
     resizeObserver.observe(container);
 
+    rebuild();
+
+    registerPaneCleanup(pane, () => {
+        resizeObserver.disconnect();
+        if (paintViews[fileName] === paintView) delete paintViews[fileName];
+    });
+
     canvas.addEventListener('contextmenu', e => {
         e.preventDefault();
     });
@@ -1257,29 +1726,33 @@ function initPaint(pane, fileName) {
             return;
         }
 
-        const width = brushSize;
+        if (!currentStroke) beginStroke();
 
-        if (lastX === bufferX && lastY === bufferY) {
-            bufferCtx.beginPath();
-            bufferCtx.arc(bufferX, bufferY, width / 2, 0, Math.PI * 2);
-            bufferCtx.fillStyle =
-                activeTool === 'eraser' ? '#ffffff' : brushColor;
-            bufferCtx.fill();
+        const point = [Math.round(bufferX * 10) / 10, Math.round(bufferY * 10) / 10];
+        const previous = currentStroke.points[currentStroke.points.length - 1];
+
+        if (!previous) {
+            paintDrawPoints(bufferCtx, currentStroke, [point]);
+        } else if (previous[0] !== point[0] || previous[1] !== point[1]) {
+            paintDrawPoints(bufferCtx, currentStroke, [previous, point]);
         } else {
-            bufferCtx.beginPath();
-            bufferCtx.moveTo(lastX, lastY);
-            bufferCtx.lineTo(bufferX, bufferY);
-            bufferCtx.strokeStyle =
-                activeTool === 'eraser' ? '#ffffff' : brushColor;
-            bufferCtx.lineWidth = width;
-            bufferCtx.lineCap = 'round';
-            bufferCtx.lineJoin = 'round';
-            bufferCtx.stroke();
+            return;
         }
 
-        lastX = bufferX;
-        lastY = bufferY;
+        currentStroke.points.push(point);
         redraw();
+
+        if (currentStroke.points.length >= MAX_POINTS_PER_STROKE) {
+            // Bardzo długą linię dzielimy na kilka pociągnięć.
+            const last = point;
+            sendStrokePart();
+            endStroke();
+            beginStroke();
+            currentStroke.points.push(last);
+            sentPointCount = 1;
+        } else if (performance.now() - lastPartTime > PART_INTERVAL_MS) {
+            sendStrokePart();
+        }
     }
 
     canvas.addEventListener('pointerdown', e => {
@@ -1361,7 +1834,7 @@ function initPaint(pane, fileName) {
 
         if (isDrawing) {
             isDrawing = false;
-            saveDrawing();
+            endStroke();
         }
 
         if (pointerToolBeforeTemporaryEraser !== null) {
@@ -1487,232 +1960,6 @@ function initHighlighting(pane, textarea) {
 
     textarea.refreshHighlighting();
 }
-
-//-----------------------------------Kocia łapka------------------//
-
-const workspaceTitle = document.getElementById("workspaceTitle");
-
-if (workspaceTitle) {
-    const catPaw = document.createElement("img");
-    catPaw.id = "catPawAnimation";
-    catPaw.src = "../cat/cat-paw1.png";
-    catPaw.alt = "";
-    document.body.appendChild(catPaw);
-
-    let pawAnimationFrame = null;
-    let pawWalkTimeout = null;
-    let catWalkStarted = false;
-
-    workspaceTitle.addEventListener("click", function(event) {
-        if (pawAnimationFrame !== null || catWalkStarted === true) {
-            return;
-        }
-
-        const startX = -75;
-        const startY = -75;
-        const targetX = event.clientX;
-        const targetY = event.clientY;
-
-        const startTime = performance.now();
-        const attackDuration = 500;
-        const returnDuration = 500;
-        const pauseDuration = 90;
-
-        catPaw.style.opacity = "1";
-
-        function animate(now) {
-            const elapsed = now - startTime;
-            catPaw.style.display = "block";
-            let x, y, scale;
-
-            if (elapsed < attackDuration) {
-                const t = elapsed / attackDuration;
-                const progress = t * t * t;
-
-                x = startX + (targetX - startX) * progress;
-                y = startY + (targetY - startY) * progress;
-                scale = 1 + 0.15 * progress;
-            } else if (elapsed < attackDuration + pauseDuration) {
-                x = targetX;
-                y = targetY;
-                scale = 1.15;
-            } else if (elapsed < attackDuration + pauseDuration + returnDuration) {
-                const t = (elapsed - attackDuration - pauseDuration) / returnDuration;
-                const progress = t * t * t;
-
-                x = targetX + (startX - targetX) * progress;
-                y = targetY + (startY - targetY) * progress;
-                scale = 1.15 * (1 - progress);
-            } else {
-                catPaw.style.opacity = "0";
-                catPaw.style.left = startX + "px";
-                catPaw.style.top = startY + "px";
-                catPaw.style.transform = "scale(1)";
-                pawAnimationFrame = null;
-                return;
-            }
-
-            catPaw.style.left = x + "px";
-            catPaw.style.top = y + "px";
-            catPaw.style.transform = `translate(-50%, -50%) scale(${scale})`;
-
-            pawAnimationFrame = requestAnimationFrame(animate);
-        }
-
-        catPaw.style.left = startX + "px";
-        catPaw.style.top = startY + "px";
-        catPaw.style.transform = "translate(-50%, -50%) scale(1)";
-
-        pawAnimationFrame = requestAnimationFrame(animate);
-    });
-
-    catPaw.addEventListener("click", function(event) {
-        event.stopPropagation();
-
-        if (pawAnimationFrame !== null) {
-            cancelAnimationFrame(pawAnimationFrame);
-            pawAnimationFrame = null;
-        }
-
-        if (pawWalkTimeout !== null) {
-            clearTimeout(pawWalkTimeout);
-            pawWalkTimeout = null;
-        }
-
-        const currentX = parseFloat(catPaw.style.left) || -59;
-        const currentY = parseFloat(catPaw.style.top) || -59;
-
-        catPaw.src = "../cat/cat-paw2.png";
-        catPaw.style.opacity = "1";
-
-        const startX = -59;
-        const startY = -59;
-
-        let dx = currentX + 59 - event.clientX;
-        let dy = currentY + 59 - event.clientY;
-
-        const distance = Math.hypot(dx, dy) || 1;
-
-        dx = dx / distance * 10;
-        dy = dy / distance * 10;
-
-        const recoilX = currentX + dx;
-        const recoilY = currentY + dy;
-
-        const recoilDuration = 180;
-        const pauseDuration = 350;
-        const returnDuration = 650;
-
-        const animationStart = performance.now();
-
-        function animatePaw(now) {
-            const elapsed = now - animationStart;
-            let x, y;
-
-            if (elapsed < recoilDuration) {
-                const t = elapsed / recoilDuration;
-                const progress = 1 - Math.pow(1 - t, 3);
-
-                x = currentX + (recoilX - currentX) * progress;
-                y = currentY + (recoilY - currentY) * progress;
-            } else if (elapsed < recoilDuration + pauseDuration) {
-                x = recoilX;
-                y = recoilY;
-            } else if (elapsed < recoilDuration + pauseDuration + returnDuration) {
-                const t = (elapsed - recoilDuration - pauseDuration) / returnDuration;
-                const progress = t * t;
-
-                x = recoilX + (startX - recoilX) * progress;
-                y = recoilY + (startY - recoilY) * progress;
-            } else {
-                catPaw.style.opacity = "0";
-                catPaw.style.left = startX + "px";
-                catPaw.style.top = startY + "px";
-                pawAnimationFrame = null;
-
-                pawWalkTimeout = setTimeout(function() {
-                    pawWalkTimeout = null;
-                    catWalkStarted = true;
-
-                    if (typeof catWalkIn === "function") {
-                        catWalkIn();
-                    }
-                }, 400);
-
-                return;
-            }
-
-            catPaw.style.left = x + "px";
-            catPaw.style.top = y + "px";
-
-            pawAnimationFrame = requestAnimationFrame(animatePaw);
-        }
-
-        pawAnimationFrame = requestAnimationFrame(animatePaw);
-    });
-}
-
-//-----------------------------------Chodzenie kota------------------//
-
-const catCharacter = document.createElement("img");
-catCharacter.id = "catCharacter";
-catCharacter.alt = "";
-catCharacter.style.display = "none";
-document.body.appendChild(catCharacter);
-
-const catSize = 85;
-const catWalkDistance = 200;
-const catWalkSpeed = 90;
-const catFrameDuration = 200;
-
-let catWalkFrame = null;
-let catWalking = false;
-
-function catWalkIn() {
-    if (catWalking) return;
-
-    catWalking = true;
-
-    const walkFrames = [
-        "../cat/cat-walk1.png",
-        "../cat/cat-walk2.png",
-        "../cat/cat-walk3.png"
-    ];
-
-    const startX = -catSize;
-    const endX = catWalkDistance;
-    const startTime = performance.now();
-
-    const walkDuration = ((endX - startX) / catWalkSpeed) * 1000;
-
-    catCharacter.style.width = catSize + "px";
-    catCharacter.style.height = catSize + "px";
-    catCharacter.style.left = startX + "px";
-    catCharacter.style.display = "block";
-    catCharacter.src = walkFrames[0];
-
-    function walk(now) {
-        const elapsed = now - startTime;
-        const progress = Math.min(elapsed / walkDuration, 1);
-
-        const x = startX + (endX - startX) * progress;
-        catCharacter.style.left = x + "px";
-
-        const frameIndex = Math.floor(elapsed / catFrameDuration) % walkFrames.length;
-        catCharacter.src = walkFrames[frameIndex];
-
-        if (progress < 1) {
-            catWalkFrame = requestAnimationFrame(walk);
-        } else {
-            catCharacter.src = "../cat/cat-sleep.png";
-            catWalkFrame = null;
-            catWalking = false;
-        }
-    }
-
-    catWalkFrame = requestAnimationFrame(walk);
-}
-
 
 /*-----------------------------------Kalkulator-----------------------------------*/
 
@@ -1855,12 +2102,6 @@ function createCalculatorWindow() {
 
     // Tutaj później uruchomimy właściwy kalkulator
     initCalculator(calculatorWindow);
-}
-
-
-// Miejsce na całą logikę kalkulatora — dopiszemy ją później
-function initCalculator(windowElement) {
-
 }
 
 
@@ -2328,12 +2569,6 @@ function initGraph(pane, fileName) {
                 return value;
             }
 
-            if (token === '+') return parseUnary();
-            if (token === '-') {
-                const value = parseUnary();
-                return x => -value(x);
-            }
-
             if (/^\d/.test(token)) {
                 const number = Number(token);
                 return () => number;
@@ -2379,33 +2614,56 @@ function initGraph(pane, fileName) {
             throw new Error('Nieoczekiwany element: ' + token);
         }
 
+        // Minus jednoargumentowy ma niższy priorytet niż potęga: -x^2 = -(x^2).
         function parseUnary() {
-            return parsePrimary();
+            if (peek() === '-') {
+                consume();
+                const value = parseUnary();
+                return x => -value(x);
+            }
+
+            if (peek() === '+') {
+                consume();
+                return parseUnary();
+            }
+
+            return parsePower();
         }
 
+        // Potęgowanie jest prawostronne; wykładnik może mieć minus (2^-x).
         function parsePower() {
-            const left = parseUnary();
+            const base = parsePrimary();
 
             if (peek() === '^') {
                 consume();
-                const right = parsePower();
-                return x => Math.pow(left(x), right(x));
+                const exponent = parseUnary();
+                return x => Math.pow(base(x), exponent(x));
             }
 
-            return left;
+            return base;
+        }
+
+        // Mnożenie jawne (*, /) oraz domyślne: 2x, 2(x+1), x(x+1), 3sin(x).
+        function startsImplicitFactor(token) {
+            return token === '(' || (token !== undefined && /^[a-zA-Z]+$/.test(token));
         }
 
         function parseProduct() {
-            let left = parsePower();
+            let left = parseUnary();
 
-            while (peek() === '*' || peek() === '/') {
-                const operator = consume();
-                const right = parsePower();
+            while (peek() === '*' || peek() === '/' || startsImplicitFactor(peek())) {
                 const previous = left;
 
-                left = operator === '*'
-                    ? x => previous(x) * right(x)
-                    : x => previous(x) / right(x);
+                if (peek() === '*' || peek() === '/') {
+                    const operator = consume();
+                    const right = parseUnary();
+                    left = operator === '*'
+                        ? x => previous(x) * right(x)
+                        : x => previous(x) / right(x);
+                } else {
+                    const right = parseUnary();
+                    left = x => previous(x) * right(x);
+                }
             }
 
             return left;
@@ -2833,14 +3091,12 @@ function initGraph(pane, fileName) {
 
     if (socket) {
         socket.on('graph-content-change', handleRemoteGraphChange);
-        socket.on('file-content-change', handleRemoteGraphChange);
-
-        pane.querySelector('.close-pane-btn').addEventListener('click', () => {
-            socket.off('graph-content-change', handleRemoteGraphChange);
-            socket.off('file-content-change', handleRemoteGraphChange);
-            resizeObserver.disconnect();
-        }, { once: true });
     }
+
+    registerPaneCleanup(pane, () => {
+        if (socket) socket.off('graph-content-change', handleRemoteGraphChange);
+        resizeObserver.disconnect();
+    });
 
     //----------------Start----------------//
 

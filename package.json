@@ -1,9 +1,13 @@
 {
   "name": "splitscreen-workspace",
   "version": "1.0.0",
+  "description": "Splitscreen Workspace: współpraca w sieci lokalnej",
+  "author": "Jakub Lewinski, Maciej Wiewióra",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
+    "server": "node server/server.js",
+    "test": "node test/ot.test.js",
     "build": "electron-builder"
   },
   "dependencies": {
@@ -22,7 +26,8 @@
       "server/**/*",
       "client/**/*",
       "main.js",
-      "package.json"
+      "package.json",
+      "Work-Splitscreen-icon.ico"
     ],
     "directories": {
       "output": "dist"

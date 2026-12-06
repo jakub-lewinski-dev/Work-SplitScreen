@@ -1,14 +1,12 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="pl">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Work SplitScreen - LAN Notepad</title>
-    <link rel="stylesheet" href="style.css"><link>
+    <link rel="stylesheet" href="style.css">
 </head>
 <body>
-
-    <body>
     <div class="app-container">
         <!-- Boczny panel (Sidebar / Aside) -->
         <aside class="sidebar" id="sidebar">
@@ -31,6 +29,7 @@
                     <button onclick="createPaintFile()">🎨 Prosty Paint</button>
                     <button onclick="openCalc()">🧮 Kalkulator</button>
                     <button onclick="createGraphFile();">📈 Graph</button>
+                    <button onclick="openFileFromDisk()">📂 Otwórz plik z dysku</button>
                 </div>
             </div>
 
@@ -76,12 +75,10 @@
             </div>
         </main>
     </div>
-</body>
-</div>
-</body>
 
-<!-- Dołączenie biblioteki Socket.io -->
-<script src="/socket.io/socket.io.js"></script>
-<script src="localscript.js"></script>
-
+    <!-- Dołączenie biblioteki Socket.io -->
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="ot.js"></script>
+    <script src="localscript.js"></script>
+</body>
 </html>
